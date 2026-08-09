@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>文档审阅</title>
+    <link rel="stylesheet" href="/styles.css">
+  </head>
+  <body>
+    <header class="topbar">
+      <div>
+        <p class="eyebrow">OPENCODE DOCUMENT REVIEW</p>
+        <h1 id="title">正在加载...</h1>
+        <p id="document-path" class="path"></p>
+      </div>
+      <div class="summary" aria-label="审阅统计"><strong id="open-count">0</strong><span>待处理</span></div>
+    </header>
+    <main class="layout">
+      <article id="document" class="document" aria-label="待审阅文档"></article>
+      <aside class="review-panel">
+        <div class="panel-heading">
+          <div><p class="eyebrow">REVIEW NOTES</p><h2>批注与修订</h2></div>
+          <button id="toggle-filter" class="ghost-button" type="button">显示全部</button>
+        </div>
+        <section id="composer" class="composer" hidden>
+          <div class="composer-heading">
+            <strong id="composer-title">添加批注</strong>
+            <button id="close-composer" class="icon-button" type="button" aria-label="关闭">×</button>
+          </div>
+          <blockquote id="selected-quote"></blockquote>
+          <label><span id="body-label">批注</span><textarea id="annotation-body" rows="4" placeholder="说明问题、疑问或理由"></textarea></label>
+          <label id="replacement-field" hidden><span>建议替换为</span><textarea id="replacement" rows="4"></textarea></label>
+          <p id="composer-error" class="error" role="alert"></p>
+          <div class="composer-actions">
+            <button id="cancel-composer" class="ghost-button" type="button">取消</button>
+            <button id="save-annotation" class="primary-button" type="button">保存</button>
+          </div>
+        </section>
+        <div id="annotation-list" class="annotation-list"></div>
+        <p id="empty-state" class="empty-state">选中文档文字即可留下批注或建议修订。</p>
+      </aside>
+    </main>
+    <div id="selection-toolbar" class="selection-toolbar" hidden>
+      <button data-kind="comment" type="button">批注</button>
+      <button data-kind="replace" type="button">建议替换</button>
+      <button data-kind="delete" type="button">建议删除</button>
+    </div>
+    <script src="/app.js" defer></script>
+  </body>
+</html>

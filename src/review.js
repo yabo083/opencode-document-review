@@ -1,12 +1,13 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto"
 import { createServer } from "node:http"
-import { access, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises"
+import { access, lstat, open, readFile, realpath, stat } from "node:fs/promises"
 import { constants } from "node:fs"
 import { extname, isAbsolute, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { spawn } from "node:child_process"
 
 import MarkdownIt from "markdown-it"
+import lockfile from "proper-lockfile"
 
 const markdown = new MarkdownIt({ html: false, linkify: true, typographer: false })
 const publicDirectory = fileURLToPath(new URL("../public/", import.meta.url))
@@ -67,51 +68,133 @@ function normalizeAnnotationInput(input) {
 }
 
 async function readJsonl(path) {
+  const handle = await openVerifiedRegularFile(path, "r", "Review sidecar", true)
+  if (!handle) return []
   try {
-    const source = await readFile(path, "utf8")
+    const source = await handle.readFile("utf8")
     if (!source.trim()) return []
-    return source.split(/\r?\n/).filter(Boolean).map((line, index) => {
+    const completeSource = source.endsWith("\n")
+      ? source
+      : source.slice(0, source.lastIndexOf("\n") + 1)
+    const annotations = new Map()
+    completeSource.split(/\r?\n/).filter(Boolean).forEach((line, index) => {
       try {
-        return JSON.parse(line)
+        const annotation = JSON.parse(line)
+        if (typeof annotation.id !== "string" || !annotation.id) {
+          throw new Error("record has no annotation id")
+        }
+        annotations.set(annotation.id, annotation)
       } catch {
         throw new Error(`Invalid JSONL record at line ${index + 1}: ${path}`)
       }
     })
+    return [...annotations.values()]
+  } finally {
+    await handle.close()
+  }
+}
+
+async function lstatOrNull(path) {
+  try {
+    return await lstat(path)
   } catch (error) {
-    if (error.code === "ENOENT") return []
+    if (error.code === "ENOENT") return null
     throw error
   }
 }
 
-async function saveJsonl(path, annotations) {
-  const serialized = annotations.length ? `${annotations.map((item) => JSON.stringify(item)).join("\n")}\n` : ""
-  const temporaryPath = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
-  await writeFile(temporaryPath, serialized, "utf8")
+function sameFile(left, right) {
+  return left.dev === right.dev && left.ino === right.ino
+}
+
+async function openVerifiedRegularFile(path, flags, label, allowMissing = false) {
+  const before = await lstatOrNull(path)
+  if (before?.isSymbolicLink()) throw new Error(`${label} must not be a symbolic link: ${path}`)
+  if (before && !before.isFile()) throw new Error(`${label} must be a regular file: ${path}`)
+  let handle
   try {
-    for (let attempt = 0; ; attempt += 1) {
-      try {
-        await rename(temporaryPath, path)
-        return
-      } catch (error) {
-        if (!["EACCES", "EBUSY", "EPERM"].includes(error.code) || attempt >= 6) throw error
-        await new Promise((resolveDelay) => setTimeout(resolveDelay, 25 * (2 ** attempt)))
-      }
-    }
+    handle = await open(path, flags, 0o600)
   } catch (error) {
-    if (!["EACCES", "EBUSY", "EPERM"].includes(error.code)) throw error
-    await writeFile(path, serialized, "utf8")
+    if (allowMissing && error.code === "ENOENT") return null
+    throw error
+  }
+  try {
+    const [after, opened] = await Promise.all([lstat(path), handle.stat()])
+    if (after.isSymbolicLink() || !after.isFile() || !opened.isFile() || !sameFile(after, opened)) {
+      throw new Error(`${label} changed while opening: ${path}`)
+    }
+    if (before && !sameFile(before, after)) throw new Error(`${label} changed while opening: ${path}`)
+    return handle
+  } catch (error) {
+    await handle.close()
+    throw error
+  }
+}
+
+async function acquireSidecarLock(path) {
+  let compromisedError
+  const release = await lockfile.lock(path, {
+    realpath: false,
+    stale: 30_000,
+    update: 10_000,
+    retries: { retries: 50, factor: 1.2, minTimeout: 20, maxTimeout: 200, randomize: true },
+    onCompromised(error) {
+      compromisedError = error
+    },
+  })
+  return async () => {
+    try {
+      await release()
+    } catch (error) {
+      if (!compromisedError) throw error
+    }
+    if (compromisedError) throw compromisedError
+  }
+}
+
+async function recoverIncompleteTail(path) {
+  const handle = await openVerifiedRegularFile(path, "r+", "Review sidecar", true)
+  if (!handle) return
+  try {
+    const source = await handle.readFile()
+    if (!source.length || source.at(-1) === 0x0a) return
+    const lastNewline = source.lastIndexOf(0x0a)
+    await handle.truncate(lastNewline + 1)
+    await handle.sync()
   } finally {
-    await rm(temporaryPath, { force: true })
+    await handle.close()
+  }
+}
+
+async function appendJsonl(path, annotation) {
+  const handle = await openVerifiedRegularFile(path, "a", "Review sidecar")
+  try {
+    const record = Buffer.from(`${JSON.stringify(annotation)}\n`, "utf8")
+    let offset = 0
+    while (offset < record.length) {
+      const { bytesWritten } = await handle.write(record, offset, record.length - offset)
+      if (!bytesWritten) throw new Error(`Failed to append review annotation: ${path}`)
+      offset += bytesWritten
+    }
+    await handle.sync()
+  } finally {
+    await handle.close()
   }
 }
 
 async function mutateSidecar(path, mutation) {
   const previous = writeQueues.get(path) || Promise.resolve()
   const operation = previous.catch(() => {}).then(async () => {
-    const annotations = await readJsonl(path)
-    const result = await mutation(annotations)
-    await saveJsonl(path, annotations)
-    return result
+    const releaseLock = await acquireSidecarLock(path)
+    try {
+      await recoverIncompleteTail(path)
+      const annotations = await readJsonl(path)
+      const result = await mutation(annotations)
+      await appendJsonl(path, result)
+      return result
+    } finally {
+      await releaseLock()
+    }
   })
   writeQueues.set(path, operation)
   try {
@@ -209,10 +292,18 @@ export async function updateAnnotationStatus(documentPath, annotationId, status)
 export async function createReviewServer(inputPath, options = {}) {
   const documentPath = await resolveDocumentPath(inputPath, options.baseDirectory || process.cwd())
   const writeToken = randomBytes(24).toString("base64url")
+  let allowedHost
+  let allowedOrigin
 
   const server = createServer(async (request, response) => {
     securityHeaders(response)
     try {
+      if (!allowedHost || request.headers.host !== allowedHost) {
+        return json(response, 421, { error: "Invalid review host" })
+      }
+      if (request.headers.origin && request.headers.origin !== allowedOrigin) {
+        return json(response, 403, { error: "Invalid review origin" })
+      }
       const url = new URL(request.url, "http://127.0.0.1")
       if (request.method === "GET" && url.pathname === "/api/health") {
         return json(response, 200, { ok: true, documentPath })
@@ -256,6 +347,8 @@ export async function createReviewServer(inputPath, options = {}) {
     server.listen(options.port ?? 0, "127.0.0.1", resolveListen)
   })
   const address = server.address()
+  allowedHost = `127.0.0.1:${address.port}`
+  allowedOrigin = `http://${allowedHost}`
   const url = `http://127.0.0.1:${address.port}`
   if (options.openBrowser !== false) openInBrowser(url)
 

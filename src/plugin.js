@@ -7,18 +7,44 @@ import {
   updateAnnotationStatus,
 } from "./review.js"
 
-const sessions = new Map()
-
 function result(value) {
   return JSON.stringify(value, null, 2)
 }
 
-function sessionKey(documentPath) {
-  return process.platform === "win32" ? documentPath.toLowerCase() : documentPath
-}
-
 export default async function DocumentReviewPlugin() {
+  const sessions = new Map()
+  const pendingStarts = new Set()
+  const stopBarriers = new Set()
+  let disposed = false
+
+  async function isStopRequested(documentPath) {
+    const paths = await Promise.all([...stopBarriers].map(async (barrier) => {
+      try {
+        return await barrier.documentPathPromise
+      } catch {
+        return null
+      }
+    }))
+    return paths.includes(documentPath)
+  }
+
+  async function closeAllSessions() {
+    const pending = [...sessions.values()]
+    sessions.clear()
+    await Promise.allSettled(pending.map(async (sessionPromise) => {
+      const session = await sessionPromise
+      await session.close()
+    }))
+  }
+
   return {
+    event: async ({ event }) => {
+      if (event.type === "server.instance.disposed") {
+        disposed = true
+        await Promise.allSettled([...pendingStarts])
+        await closeAllSessions()
+      }
+    },
     tool: {
       document_review_start: tool({
         description: "Open a local browser review page for an explicit Markdown file. The source stays read-only; annotations are written beside it as .review.jsonl.",
@@ -27,17 +53,39 @@ export default async function DocumentReviewPlugin() {
           openBrowser: tool.schema.boolean().optional().default(true).describe("Open the system browser after starting the local server"),
         },
         async execute(args, context) {
-          const documentPath = await resolveDocumentPath(args.path, context.directory)
-          const key = sessionKey(documentPath)
-          const existing = sessions.get(key)
-          if (existing) {
+          if (disposed) throw new Error("Document review plugin instance is disposed")
+          const operation = (async () => {
+            const documentPath = await resolveDocumentPath(args.path, context.directory)
+            if (disposed) throw new Error("Document review plugin instance is disposed")
+            if (await isStopRequested(documentPath)) throw new Error("Document review session start was cancelled by a concurrent stop")
+            let sessionPromise = sessions.get(documentPath)
+            const reused = Boolean(sessionPromise)
+            if (!sessionPromise) {
+              sessionPromise = createReviewServer(documentPath, { openBrowser: args.openBrowser })
+              sessions.set(documentPath, sessionPromise)
+            }
+            let session
+            try {
+              session = await sessionPromise
+            } catch (error) {
+              if (sessions.get(documentPath) === sessionPromise) sessions.delete(documentPath)
+              throw error
+            }
+            if (disposed || await isStopRequested(documentPath)) {
+              if (sessions.get(documentPath) === sessionPromise) sessions.delete(documentPath)
+              await session.close()
+              if (disposed) throw new Error("Document review plugin instance is disposed")
+              throw new Error("Document review session start was cancelled by a concurrent stop")
+            }
             context.metadata?.({ title: `Reviewing ${documentPath}` })
-            return result({ reused: true, documentPath, sidecarPath: existing.sidecarPath, url: existing.url })
+            return result({ reused, documentPath, sidecarPath: session.sidecarPath, url: session.url })
+          })()
+          pendingStarts.add(operation)
+          try {
+            return await operation
+          } finally {
+            pendingStarts.delete(operation)
           }
-          const session = await createReviewServer(documentPath, { openBrowser: args.openBrowser })
-          sessions.set(key, session)
-          context.metadata?.({ title: `Reviewing ${documentPath}` })
-          return result({ reused: false, documentPath, sidecarPath: session.sidecarPath, url: session.url })
         },
       }),
 
@@ -79,14 +127,21 @@ export default async function DocumentReviewPlugin() {
           path: tool.schema.string().describe("Absolute Markdown path, or a path relative to the current OpenCode directory"),
         },
         async execute(args, context) {
-          const documentPath = await resolveDocumentPath(args.path, context.directory)
-          const key = sessionKey(documentPath)
-          const session = sessions.get(key)
-          if (!session) return result({ stopped: false, documentPath, reason: "No active review session" })
-          await session.close()
-          sessions.delete(key)
-          context.metadata?.({ title: `Stopped review for ${documentPath}` })
-          return result({ stopped: true, documentPath })
+          const barrier = { documentPathPromise: resolveDocumentPath(args.path, context.directory) }
+          stopBarriers.add(barrier)
+          try {
+            const documentPath = await barrier.documentPathPromise
+            await Promise.allSettled([...pendingStarts])
+            const sessionPromise = sessions.get(documentPath)
+            if (!sessionPromise) return result({ stopped: false, documentPath, reason: "No active review session" })
+            sessions.delete(documentPath)
+            const session = await sessionPromise
+            await session.close()
+            context.metadata?.({ title: `Stopped review for ${documentPath}` })
+            return result({ stopped: true, documentPath })
+          } finally {
+            stopBarriers.delete(barrier)
+          }
         },
       }),
     },
